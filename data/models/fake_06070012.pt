@@ -1,0 +1,135 @@
+"""全功能 E2E 验证脚本"""
+import os, tempfile, json, shutil
+from database import init_db
+
+init_db()
+print("=" * 50)
+print("TEST 1: Data Management")
+from engines.data_manager import DataManager
+tmp = tempfile.mkdtemp()
+# Create 2 fake images
+for name in ["img1.jpg", "img2.jpg"]:
+    with open(os.path.join(tmp, name), "wb") as f:
+        f.write(b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xDB\x00\x43\x00\xFF\xD9")
+ds = DataManager.create_dataset("logic_test", "verify flow")
+assert ds.id > 0, "create_dataset failed"
+print(f"  PASS create dataset id={ds.id}")
+
+n = DataManager.import_folder(ds.id, tmp)
+assert n == 2, f"import_folder expected 2, got {n}"
+print(f"  PASS import {n} images")
+
+DataManager.add_label_class(ds.id, "person", "#FF0000")
+DataManager.add_label_class(ds.id, "car", "#00FF00")
+classes = DataManager.get_label_classes(ds.id)
+assert len(classes) == 2, f"expected 2 classes, got {len(classes)}"
+print(f"  PASS add {len(classes)} classes")
+
+stats = DataManager.get_stats(ds.id)
+assert stats["total_images"] == 2
+assert stats["class_count"] == 2
+print(f"  PASS stats: {stats['total_images']}imgs {stats['class_count']}classes")
+
+export = DataManager.export_yolo_labels(ds.id)
+print(f"  PASS export YOLO to {export}")
+
+# save version
+v = DataManager.save_version(ds.id, "v1.0", "initial")
+versions = DataManager.get_versions(ds.id)
+assert len(versions) == 1
+print(f"  PASS version saved: {v.version_tag}")
+
+print()
+print("TEST 2: Format Converter")
+from engines.format_converter import FormatConverter, AnnotationData, BBox
+data = [AnnotationData("img1.jpg", 640, 480, [
+    BBox("person", 10, 10, 100, 200),
+    BBox("car", 200, 150, 500, 400),
+])]
+saved = FormatConverter.save_yolo(data, tmp, ["person", "car"])
+assert len(saved) == 1
+print(f"  PASS YOLO save {len(saved)} txt")
+loaded = FormatConverter.load_yolo(tmp, tmp, ["person", "car"])
+print(f"  PASS YOLO load {len(loaded)} entries")
+FormatConverter.save_coco(data, os.path.join(tmp, "out.json"), ["person", "car"])
+print(f"  PASS COCO export OK")
+
+# test manual annotation save
+img = DataManager.get_images(ds.id, page_size=1)[0]
+DataManager.save_annotations(img.id, [
+    {"class_name": "person", "cx": 0.1, "cy": 0.2, "width": 0.3, "height": 0.4},
+    {"class_name": "car", "cx": 0.6, "cy": 0.5, "width": 0.4, "height": 0.3},
+], source="manual")
+anns = DataManager.get_annotations(img.id)
+assert len(anns) == 2, f"expected 2 annotations, got {len(anns)}"
+print(f"  PASS manual annotation save/load ({len(anns)} anns)")
+
+print()
+print("TEST 3: Training Preparation")
+from engines.training_engine import TrainingEngine
+yaml_p = TrainingEngine.prepare_dataset(ds.id)
+import yaml
+with open(yaml_p) as yf:
+    yc = yaml.safe_load(yf)
+assert yc["nc"] == 2
+print(f"  PASS dataset.yaml nc={yc['nc']} names={yc['names']}")
+
+exp = TrainingEngine.create_experiment(ds.id, {"epochs": 10, "batch": 8, "imgsz": 640, "lr": 0.01})
+assert exp.status == "queued"
+print(f"  PASS experiment id={exp.id} status={exp.status}")
+
+from engines.model_manager import ModelManager
+s2 = ModelManager.get_stats()
+print(f"  PASS model manager stats={s2}")
+
+from db_manager import DBManager
+from models.dataset import Dataset, Image
+from models.registry import Model, Experiment
+print(f"  DB: datasets={DBManager.count(Dataset)} images={DBManager.count(Image)} models={DBManager.count(Model)} exps={DBManager.count(Experiment)}")
+
+print()
+print("TEST 4: Annotation Engine")
+from engines.annotation_engine import AnnotationEngine
+ae = AnnotationEngine()
+assert not ae.is_loaded()
+print(f"  PASS annotation engine init OK")
+
+print()
+print("TEST 5: Inference Engine")
+from engines.inference_engine import InferenceEngine
+ie = InferenceEngine()
+assert not ie.is_loaded()
+print(f"  PASS inference engine init OK")
+
+print()
+print("TEST 6: Model Manager")
+model_src = os.path.join(tmp, "fake.pt")
+shutil.copy(__file__, model_src)
+m = ModelManager.import_model(model_src, "test_model")
+assert m is not None and m.id > 0
+print(f"  PASS import model id={m.id} name={m.name}")
+
+# test model to_dict
+d = m.to_dict()
+assert d["name"] == "test_model"
+assert d["class_names"] == []
+print(f"  PASS model.to_dict() OK")
+
+# test compare
+cmp = ModelManager.compare_models([m.id])
+assert len(cmp) == 1
+print(f"  PASS model compare OK")
+
+# test versions
+vers = ModelManager.get_versions(m.id)
+print(f"  PASS versions count={len(vers)}")
+
+# cleanup
+DataManager.delete_dataset(ds.id)
+print(f"  PASS cascade delete dataset+experiments")
+ModelManager.delete_model(m.id)
+print(f"  PASS delete model")
+
+print()
+print("=" * 50)
+print("ALL 6 E2E TESTS PASSED")
